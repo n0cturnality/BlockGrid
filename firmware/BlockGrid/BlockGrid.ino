@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// BlockGrid v1.1
+// BlockGrid v1.2
 //
 // A desk-size Bitcoin dashboard for an ESP32 driving a Waveshare
 // RGB-Matrix-P2.5-96x48-F (96x48 HUB75) LED panel: the current block height,
@@ -9,16 +9,20 @@
 //
 // Before uploading:
 //  - set PANEL_VERSION and HAS_BUTTONS below
-//  - keep build_opt.h next to this file, and restart the Arduino IDE once
-//    after adding it (it sets the panel library's colour depth)
+//  - keep build_opt.h and seasonal_particles.h next to this file, and
+//    restart the Arduino IDE once after adding build_opt.h (it sets the
+//    panel library's colour depth)
+//  - Tools > Partition Scheme > Minimal SPIFFS (1.9MB APP with OTA)
 //
 // https://github.com/n0cturnality/BlockGrid
 // MIT License, (c) 2026 n0cturnality. See LICENSE.
 // ---------------------------------------------------------------------------
 
-#define BLOCKGRID_VERSION "1.1"
+#define BLOCKGRID_VERSION "1.2"
 
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include "seasonal_particles.h"   // falling petals, fireflies, leaves and snow behind the data
+#include <time.h>                 // the season comes from the date (NTP, see startClock())
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -389,6 +393,26 @@ const tImage *manGlyph = &manGlyphImg;
 // reorder global variable declarations the way it does function
 // prototypes, so this one has to physically come first.
 MatrixPanel_I2S_DMA *dma_display = nullptr;
+
+// ---------- Frames on the double-buffered panel ----------
+// flipDMABuffer() only asks for the buffer switch; the panel keeps showing
+// the old buffer until it finishes its current refresh (about 11 ms at
+// ~89 Hz). Drawing into that buffer before then (clearScreen() first of all)
+// would wipe what's on screen and show as a flicker. So every frame starts
+// with beginFrame(), which waits until the last endFrame()'s switch has
+// surely happened, and ends with endFrame(). Normally frames are 30 ms or
+// more apart and nothing waits.
+volatile uint32_t lastFlipUs = 0;
+void beginFrame() {
+    int rate = dma_display->calculated_refresh_rate;
+    uint32_t settleUs = (rate > 0 ? 1000000UL / rate : 13000UL) + 2000UL;   // one refresh, plus a margin
+    while (micros() - lastFlipUs < settleUs) delayMicroseconds(250);
+    dma_display->clearScreen();
+}
+void endFrame() {
+    dma_display->flipDMABuffer();
+    lastFlipUs = micros();
+}
 
 // ---------- Text font (matches the simulator exactly) ----------
 // Every piece of text on the panel is drawn with this font instead of
@@ -1091,6 +1115,24 @@ std::atomic<int32_t> webPendingPriceSrc{-1};
 std::atomic<int32_t> webPendingBlockSrc{-1};
 std::atomic<int32_t> webPendingInterval{-1};
 std::atomic<int32_t> webPendingDisplay{-1};   // 0 = turn the display off, 1 = back on
+std::atomic<int32_t> webPendingSeason{-1};    // falling particles: an index into seasonModeNames
+
+// ---------- Falling particles ----------
+// What falls behind the data (see seasonal_particles.h): Auto picks the
+// season from the date, northern hemisphere; Off draws nothing.
+enum SeasonMode : uint8_t { SEASON_AUTO, SEASON_SPRING, SEASON_SUMMER, SEASON_AUTUMN, SEASON_WINTER, SEASON_OFF, NUM_SEASON_MODES };
+const char *const seasonModeNames[NUM_SEASON_MODES] = { "Auto", "Spring", "Summer", "Autumn", "Winter", "Off" };
+const char *const seasonNames[4] = { "Spring", "Summer", "Autumn", "Winter" };
+uint8_t seasonMode = SEASON_OFF;   // off until turned on from the web page
+bool seasonFromClock = false;   // Auto, and the date is known (the web page says which season it picked)
+// 1: a small task keeps drawing frames while loop() is blocked in a price
+// or block check, so the particles don't stop for a second or two every
+// minute. 0: they pause during checks instead, and the task (6 KB) isn't made.
+#define PARTICLES_DURING_CHECKS 1
+TaskHandle_t particleTask = nullptr;
+volatile bool particleTaskRun = false;    // set while a check is running
+volatile bool particleTaskIdle = true;    // false while the task may be drawing
+PriceSnapshot particleTaskSnap;           // what the task draws: the screen as it was before the check
 std::atomic<uint32_t> webRebootRequestedMs{0};   // 0 = no reboot requested
 volatile bool bootComplete = false;              // splash finished, normal display running
 esp_timer_handle_t splashTimer = nullptr;       // draws splash frames during the first fetch (see splashTimerCallback())
@@ -1469,7 +1511,8 @@ void handleSaveWifi() {
 //   POST /api/set      brightness=1..255, brand=<index>, currency=<index>,
 //                      effect=<index>, priceSource=<index>, blockSource=<index>,
 //                      interval=<index>, display=0|1 (display off / on),
-//                      nodeUrl=<My node's address>
+//                      nodeUrl=<My node's address>, season=<index> (falling
+//                      particles: Auto, Spring, Summer, Autumn, Winter, Off)
 //                      (form-encoded; any combination) — returns the status
 //   POST /api/reboot   reboots half a second after replying
 //   GET/POST /api/wifi/scan, POST /api/wifi   the Wi-Fi card (see "Nearby
@@ -1687,6 +1730,12 @@ static const char CONTROL_PAGE[] PROGMEM = R"HTMLPAGE(<!DOCTYPE html>
     <div class="seg" id="effects"></div>
   </section>
 
+  <section class="card" id="seasonCard" hidden>
+    <h2>Falling particles</h2>
+    <div class="seg" id="seasons"></div>
+    <div class="note" id="seasonNote"></div>
+  </section>
+
   </div>
   <div class="col">
   <section class="card">
@@ -1800,6 +1849,13 @@ function render(s) {
   segs('brands', s.brands, s.brand, i => send('brand=' + i));
   segs('currencies', s.currencies, s.currencies.indexOf(s.currency), i => send('currency=' + i));
   if (s.effects) segs('effects', s.effects, s.effect, i => send('effect=' + i));
+  if (s.seasons) {   // falling particles: Auto picks the season from the date
+    $('seasonCard').hidden = false;
+    segs('seasons', s.seasons, s.season, i => send('season=' + i));
+    $('seasonNote').textContent = s.season !== 0 ? '' : s.seasonClock
+      ? 'Auto picks the season from the date (northern hemisphere). Now: ' + s.seasonNow.toLowerCase() + '.'
+      : 'Auto picks the season from the date once BlockGrid has set its clock. Spring until then.';
+  }
   if (s.priceSrcs) {
     segs('priceSrcs', s.priceSrcs, s.priceSrc, i => send('priceSource=' + i));
     segs('blockSrcs', s.blockSrcs, s.blockSrc, i => send('blockSource=' + i));
@@ -2288,6 +2344,12 @@ void buildStatusJson(char *buf, size_t bufSize) {
     n = 0;
     for (uint8_t i = 0; i < NUM_PRICE_FX && n < sizeof(effects); i++)
         n += snprintf(effects + n, sizeof(effects) - n, "%s\"%s\"", i ? "," : "", priceFxNames[i]);
+    char seasons[64] = "";
+    n = 0;
+    for (uint8_t i = 0; i < NUM_SEASON_MODES && n < sizeof(seasons); i++)
+        n += snprintf(seasons + n, sizeof(seasons) - n, "%s\"%s\"", i ? "," : "", seasonModeNames[i]);
+    int32_t psm = webPendingSeason.load();
+    uint8_t seasonIdx = psm >= 0 ? (uint8_t)psm : seasonMode;
 
     // The network in use, and one the page asked for that didn't work.
     char ssidEsc[200], failEsc[200], nodeEsc[2 * NODE_URL_MAX + 8];
@@ -2299,12 +2361,14 @@ void buildStatusJson(char *buf, size_t bufSize) {
     snprintf(buf, bufSize,
         "{\"name\":\"%s\",\"mode\":\"%s\",\"display\":%s,\"brightness\":%u,\"brand\":%u,\"brands\":[%s],"
         "\"currency\":\"%s\",\"currencies\":[%s],\"effect\":%u,\"effects\":[%s],"
+        "\"season\":%u,\"seasons\":[%s],\"seasonNow\":\"%s\",\"seasonClock\":%s,"
         "\"block\":%lu,\"price\":%.0f,\"change\":%s,\"sats\":%.0f,"
         "\"updatedAgo\":%lu,\"stale\":%s,\"priceFrom\":\"%s\","
         "\"priceSrc\":%u,\"priceSrcs\":[%s],\"blockSrc\":%u,\"blockSrcs\":[%s],\"interval\":%u,\"intervals\":[%s],"
         "\"rssi\":%d,\"ssid\":\"%s\",\"wifiFail\":\"%s\",\"nodeUrl\":\"%s\",\"nodeOk\":%s,\"nodeErr\":\"%s\",\"blockFrom\":\"%s\",\"heap\":%u,\"largest\":%u,\"uptime\":%lu}",
         getDeviceHostname().c_str(), mode, dispOn ? "true" : "false", brightness, brandIdx, brands,
         currencyCode(cur), currencies, fxIdx, effects,
+        seasonIdx, seasons, seasonNames[falling::getSeason()], seasonFromClock ? "true" : "false",
         (unsigned long)snap.blockHeight, price, changeStr, sats,
         updatedAgo, stale ? "true" : "false", lastPriceFrom,
         pps >= 0 ? (unsigned)pps : currentPriceSrc, priceSrcs, pbs >= 0 ? (unsigned)pbs : currentBlockSrc, blockSrcs,
@@ -2316,7 +2380,7 @@ void buildStatusJson(char *buf, size_t bufSize) {
 }
 
 void sendStatus(int code) {
-    char buf[1792];
+    char buf[2048];
     buildStatusJson(buf, sizeof(buf));
     server.sendHeader("Cache-Control", "no-store");
     server.send(code, "application/json", buf);
@@ -2384,6 +2448,10 @@ void handleApiSet() {
     if (server.hasArg("effect")) {
         long v = server.arg("effect").toInt();
         if (v >= 0 && v < NUM_PRICE_FX) webPendingPriceFx.store((int32_t)v);
+    }
+    if (server.hasArg("season")) {
+        long v = server.arg("season").toInt();
+        if (v >= 0 && v < NUM_SEASON_MODES) webPendingSeason.store((int32_t)v);
     }
     sendStatus(200);
 }
@@ -2474,7 +2542,7 @@ void startAccessPoint() {
     // the IP), dimmer trail green for static labels — meaningful, not
     // arbitrary: it's the same "bright = important" language the splash
     // itself uses for the resolved word against the dimmer falling rain.
-    dma_display->clearScreen();
+    beginFrame();
     dma_display->setTextSize(1);
     dma_display->setTextColor(dma_display->color565(200, 255, 200));
     dma_display->setCursor(2, 1);
@@ -2491,7 +2559,7 @@ void startAccessPoint() {
     dma_display->setCursor(2, 37);
     dma_display->setTextColor(dma_display->color565(200, 255, 200));
     dma_display->print(apPassword);
-    dma_display->flipDMABuffer();
+    endFrame();
 }
 
 // In Wi-Fi setup mode with a saved network, try that network again every
@@ -2530,14 +2598,14 @@ void setupOTA() {
     ArduinoOTA.onStart([]() {
         Serial.println("OTA update starting...");
         setDisplayOff(false, "update");   // the progress bar needs to be seen
-        dma_display->clearScreen();
+        beginFrame();
         dma_display->setTextSize(1);
         dma_display->setTextColor(dma_display->color565(255, 200, 0));
         dma_display->setCursor(2, 10);
         dma_display->print("OTA Update");
         dma_display->setCursor(2, 19);
         dma_display->print("Starting...");
-        dma_display->flipDMABuffer();
+        endFrame();
     });
 
     ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
@@ -2550,7 +2618,7 @@ void setupOTA() {
 
         Serial.printf("OTA progress: %u%%\r", pct);
 
-        dma_display->clearScreen();
+        beginFrame();
         dma_display->setTextSize(1);
         dma_display->setTextColor(dma_display->color565(255, 200, 0));
         dma_display->setCursor(2, 10);
@@ -2562,30 +2630,30 @@ void setupOTA() {
         int barWidth = map(pct, 0, 100, 0, PANEL_RES_X - 4);
         dma_display->drawRect(2, 30, PANEL_RES_X - 4, 8, dma_display->color565(80, 80, 80));
         dma_display->fillRect(2, 30, barWidth, 8, dma_display->color565(0, 200, 0));
-        dma_display->flipDMABuffer();
+        endFrame();
     });
 
     ArduinoOTA.onEnd([]() {
         saveBrightnessNow();
         Serial.println("\nOTA update complete. Rebooting...");
-        dma_display->clearScreen();
+        beginFrame();
         dma_display->setTextSize(1);
         dma_display->setTextColor(dma_display->color565(0, 255, 0));
         dma_display->setCursor(2, 18);
         dma_display->print("Update done!");
         dma_display->setCursor(2, 27);
         dma_display->print("Rebooting...");
-        dma_display->flipDMABuffer();
+        endFrame();
     });
 
     ArduinoOTA.onError([](ota_error_t error) {
         Serial.printf("OTA error [%u]\n", error);
-        dma_display->clearScreen();
+        beginFrame();
         dma_display->setTextSize(1);
         dma_display->setTextColor(dma_display->color565(255, 0, 0));
         dma_display->setCursor(2, 18);
         dma_display->print("OTA FAILED");
-        dma_display->flipDMABuffer();
+        endFrame();
     });
 
     ArduinoOTA.begin();   // also starts mDNS as blockgrid-xxxx.local
@@ -2789,7 +2857,7 @@ void drawSplashFrame(bool allowSpawning = true) {
             }
     }
 
-    dma_display->clearScreen();
+    beginFrame();
 
     // Rain
     for (uint8_t r = 0; r < MR_ROWS; r++) {
@@ -2847,7 +2915,7 @@ void drawSplashFrame(bool allowSpawning = true) {
                 if ((letterCols[i][cx] >> ry) & 1) fxPixel(x + cx, RAIN_WORD_Y + ry, cr, cg, cb);
     }
     fxSweep.on = false;
-    dma_display->flipDMABuffer();
+    endFrame();
 }
 
 // ---------- Setup ----------
@@ -2868,6 +2936,10 @@ void setup() {
     if (currentBrandIndex >= NUM_BRAND_PROFILES) currentBrandIndex = 0;
     currentPriceFx = preferences.getUChar("priceFx", FX_FLASH);
     if (currentPriceFx >= NUM_PRICE_FX) currentPriceFx = FX_FLASH;
+    seasonMode = preferences.getUChar("seasonMode", SEASON_OFF);
+    if (seasonMode >= NUM_SEASON_MODES) seasonMode = SEASON_OFF;
+    updateSeason();
+    startParticleTask();
     currentPriceSrc = preferences.getUChar("priceSrc", PRICE_SRC_AUTO);
     if (currentPriceSrc >= NUM_PRICE_SRC) currentPriceSrc = PRICE_SRC_AUTO;
     currentBlockSrc = preferences.getUChar("blockSrc", BLOCK_SRC_AUTO);
@@ -2943,8 +3015,8 @@ void setup() {
     dma_display = new MatrixPanel_I2S_DMA(mxconfig);
     dma_display->begin();
     dma_display->setBrightness8(currentBrightness);
-    dma_display->clearScreen();
-    dma_display->flipDMABuffer(); // makes the initial blank screen actually visible — with double buffering, the front buffer otherwise stays whatever it was until the first flip
+    beginFrame();
+    endFrame(); // makes the initial blank screen actually visible — with double buffering, the front buffer otherwise stays whatever it was until the first flip
     // the extended (128-255) character range for backward compatibility —
     // characters like ¥ (0x9D) render as the wrong glyph unless this is
     // explicitly enabled. See adafruit/Adafruit-GFX-Library#22.
@@ -3013,6 +3085,7 @@ void setup() {
     Serial.println("\nConnected to WiFi: " + WiFi.localIP().toString());
     currentState = DeviceState::RUNNING;
     setupOTA();
+    startClock();        // the date, for the particles' season
     startWebControl();   // reachable from here on; reports "starting up" until the splash ends
 
     // Boot splash sequence. Every phase boundary below logs how long that
@@ -3438,7 +3511,10 @@ uint32_t fetchBlockHeightFrom(const char *host, const char *url, bool plainHttp)
 }
 // ---------- Display ----------
 void displayBitcoinInfo(const PriceSnapshot &snap, BlockAnim *anim) {
-    dma_display->clearScreen();
+    beginFrame();
+    // Falling particles first: everything drawn below covers them, so they
+    // fall behind the data. They move on by the time since the last frame.
+    falling::draw(dma_display);
 
     const BrandProfile &brand   = brandProfiles[currentBrandIndex];
     const Currency      currency = currencyOptions[currentCurrencyIndex];
@@ -3724,7 +3800,7 @@ void displayBitcoinInfo(const PriceSnapshot &snap, BlockAnim *anim) {
     } else if (brand.titleImage == nullptr) {
         drawPlaceholderBox(1, 0, 21, 28);
     }
-    dma_display->flipDMABuffer();
+    endFrame();
 }
 
 // ---------- Button handling (non-blocking, debounced) ----------
@@ -3775,12 +3851,12 @@ void rebootNow(const char *reason) {
     Serial.printf("%s — rebooting...\n", reason);
     saveBrightnessNow();   // a change made just before the reboot isn't lost
     setDisplayOff(false, "rebooting");
-    dma_display->clearScreen();
+    beginFrame();
     dma_display->setTextSize(1);
     dma_display->setTextColor(dma_display->color565(255, 60, 60));
     dma_display->setCursor(14, 20);
     dma_display->print("REBOOTING");
-    dma_display->flipDMABuffer(); // without this the message stays in the back buffer and is never actually seen
+    endFrame(); // without this the message stays in the back buffer and is never actually seen
     delay(300); // let the message actually show before the restart cuts the display driver off
     ESP.restart();
 }
@@ -3827,6 +3903,14 @@ void processWebCommands() {
         priceFx.active = false;   // a new choice applies from the next price change
         preferences.putUChar("priceFx", currentPriceFx);
         Serial.printf("Price effect set to %s (web)\n", priceFxNames[currentPriceFx]);
+    }
+    int32_t sm = webPendingSeason.exchange(-1);
+    if (sm >= 0 && sm < NUM_SEASON_MODES && (uint8_t)sm != seasonMode) {
+        seasonMode = (uint8_t)sm;
+        preferences.putUChar("seasonMode", seasonMode);
+        updateSeason();
+        Serial.printf("Falling particles set to %s (web)\n", seasonModeNames[seasonMode]);
+        redraw = true;   // particles turned off disappear at once
     }
     // Data sources: saved, and a check is made straight away with the new
     // setting rather than waiting for the next one.
@@ -4099,6 +4183,7 @@ PriceSnapshot currentSnapshot() {
 // animation isn't simply dropped, even though the animation itself can't
 // be interrupted mid-flight.
 void playNewBlockAnimation(uint32_t oldValue, uint32_t newValue, PriceSnapshot snap) {
+    falling::flurry();   // a burst of particles with the new block
     BlockAnim anim = { oldValue, newValue, millis() };
     while (millis() - anim.startMs < BLOCK_ANIM_DURATION_MS) {
         handleButtons();
@@ -4165,12 +4250,98 @@ void playPriceFx(const PriceSnapshot &snap) {
     displayBitcoinInfo(snap);
 }
 
+// ---------- Falling particles: season, frames ----------
+// Sets what falls from the setting and, for Auto, the date. Cheap; called at
+// start-up, when the setting changes and once a minute.
+void updateSeason() {
+    falling::enabled = seasonMode != SEASON_OFF;
+    seasonFromClock = false;
+    if (seasonMode >= SEASON_SPRING && seasonMode <= SEASON_WINTER) { falling::setSeason(seasonMode - SEASON_SPRING); return; }
+    struct tm t;
+    if (getLocalTime(&t, 0)) {   // 0: don't wait; spring until the clock is set
+        falling::setSeason(falling::seasonForMonth(t.tm_mon + 1));
+        seasonFromClock = true;
+    } else falling::setSeason(0);
+}
+
+// Sets the clock from the internet. Only the month is used (for the season),
+// so UTC is fine. Called once Wi-Fi is up, and again after a reconnect.
+void startClock() {
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+}
+
+// Keeps the main screen moving while particles are on: a frame about every
+// 33 ms (30 per second), or less often if a frame takes longer to draw. Called
+// from loop() on every pass; does nothing on other screens, with the display
+// off, or with particles off.
+void animateParticles() {
+    static uint32_t lastFrameMs = 0, lastSeasonMs = 0, frameIntervalMs = 33;
+    uint32_t ms = millis();
+    if (lastSeasonMs == 0 || ms - lastSeasonMs >= 60000) { lastSeasonMs = ms | 1; updateSeason(); }
+    if (!falling::enabled || displayOff || ms - lastFrameMs < frameIntervalMs) return;
+    lastFrameMs = ms;
+    uint32_t t0 = micros();
+    displayBitcoinInfo(currentSnapshot());
+    uint32_t took = (micros() - t0) / 1000;
+    frameIntervalMs = took * 2 > 33 ? took * 2 : 33;   // leave loop() at least half the time
+}
+
+// The particle task: draws frames while particleTaskRun is set (during a
+// check), then sleeps until the next one. Runs on core 0, where Wi-Fi runs,
+// so it doesn't slow the HTTPS work on core 1.
+void particleTaskLoop(void *) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        while (particleTaskRun) {
+            uint32_t t0 = millis();
+            displayBitcoinInfo(particleTaskSnap);
+            uint32_t took = millis() - t0;
+            vTaskDelay(pdMS_TO_TICKS(took < 33 ? 33 - took : 1));
+        }
+        particleTaskIdle = true;
+    }
+}
+
+// Made once at start-up, before the HTTPS connections take their memory.
+void startParticleTask() {
+#if PARTICLES_DURING_CHECKS
+    if (xTaskCreatePinnedToCore(particleTaskLoop, "particles", 6144, nullptr, 1, &particleTask, 0) != pdPASS) {
+        particleTask = nullptr;
+        Serial.println("Couldn't start the particle task — particles will pause during checks");
+    }
+#endif
+}
+
+// Starts frames from the particle task for the length of a check. Returns
+// false (nothing started) when there's nothing to animate.
+bool startParticleFrames(const PriceSnapshot &snap) {
+    if (!particleTask || !falling::enabled || displayOff) return false;
+    particleTaskSnap = snap;
+    particleTaskIdle = false;
+    particleTaskRun = true;
+    xTaskNotifyGive(particleTask);
+    return true;
+}
+
+// Stops them, and waits for a frame that's mid-draw to finish, so loop()
+// has the screen to itself again.
+void stopParticleFrames() {
+    if (!particleTaskRun) return;
+    particleTaskRun = false;
+    while (!particleTaskIdle) delay(1);
+}
+
 // Regular periodic refresh (called from loop()) — fetch, cache, and
 // display immediately, no splash/minimum-duration logic involved.
 void refreshBitcoinData() {
     uint32_t previousBlockHeight = lastBlockHeight;  // last GOOD height (failures never overwrite it), captured before this fetch can update it
     PriceSnapshot before = currentSnapshot();        // what the screen shows now, for the price-change effect
-    PriceSnapshot snap = fetchAndCacheBitcoinData(true);
+    // With particles on, the particle task keeps the screen moving while the
+    // check blocks loop(). The buttons and web page then wait until it's
+    // done (allowUi = false), so only one of the two ever draws.
+    bool animating = startParticleFrames(before);
+    PriceSnapshot snap = fetchAndCacheBitcoinData(!animating);
+    stopParticleFrames();
     startPriceFx(before, snap);
 
     // previousBlockHeight > 0 excludes the very first successful fetch
@@ -4209,6 +4380,7 @@ void loop() {
     handleButtons();  // cheap poll — fine to run every loop pass
     pollWifiScan();     // the web page's Wi-Fi card
     processWifiJoin();
+    animateParticles(); // the main screen's falling particles (RUNNING and RECONNECTING both show it)
 
     unsigned long now = millis();
 
@@ -4233,6 +4405,7 @@ void loop() {
             currentState = DeviceState::RUNNING;
             wifiLostSinceMs = 0;
             setupOTA();  // re-arm OTA in case the IP/mDNS state went stale
+            startClock();
             lastPriceCheckMs = lastBlockCheckMs = 0;   // fresh data straight away
         } else if (now - wifiLostSinceMs >= WIFI_FALLBACK_SETUP_MS) {
             Serial.printf("No WiFi for %lus — switching to Wi-Fi setup mode\n", (now - wifiLostSinceMs) / 1000UL);

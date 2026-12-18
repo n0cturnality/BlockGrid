@@ -36,6 +36,7 @@ BlockGrid shows the current block height, the price and its 24-hour change, and 
 - **Price:** in USD, EUR or JPY, with the 24-hour change and sats per $1, €1 or ¥100. Yen is shown in 万 (units of 10,000), the way large amounts are written in Japan.
 - **Price effect:** roll, flash, sweep or none.
 - **Two looks:** the Bitcoin logo, or ビットコイン in Japanese katakana.
+- **Falling particles** (off until turned on): cherry petals tumbling on the wind in spring; fireflies and a firework for each new block in summer; Japanese maple and ginkgo leaves swinging as they fall in autumn; snow in three depths, with sparkling crystals, in winter. Drawn behind the figures at about 30 frames per second. The season follows the date (set over NTP, northern hemisphere), or can be fixed.
 - **Brightness:** 21 steps from 1 to 255, plus display off.
 - **Flicker-free output:** double-buffered DMA drive of the HUB75 panel, at 6-bit colour per channel.
 
@@ -46,7 +47,7 @@ BlockGrid shows the current block height, the price and its 24-hour change, and 
 
 **Setup and control**
 - **Captive-portal Wi-Fi setup:** BlockGrid starts its own password-protected access point. Joining it from a phone opens the setup page automatically, with a scan of nearby networks and their signal strength; hidden networks can be entered by name.
-- **Web control page:** served at `http://blockgrid-xxxx.local` (mDNS) or the device's IP address. It covers brightness, display on/off, look, currency, price effect, data sources, polling interval, Wi-Fi and device status, and refreshes every 5 seconds from a JSON status endpoint, so changes made with the buttons show up on it.
+- **Web control page:** served at `http://blockgrid-xxxx.local` (mDNS) or the device's IP address. It covers brightness, display on/off, look, currency, price effect, falling particles, data sources, polling interval, Wi-Fi and device status, and refreshes every 5 seconds from a JSON status endpoint, so changes made with the buttons show up on it.
 - **Persistent settings:** stored in the ESP32's NVS flash, so they survive restarts and firmware updates.
 - **Wi-Fi recovery:** reconnects with a back-off of 15 seconds rising to 60. After 3 minutes offline it falls back to the setup access point, retries the saved network every 2 minutes, and rejoins it automatically when it's back.
 - **OTA updates:** firmware can be uploaded over Wi-Fi from the Arduino IDE (ArduinoOTA), protected by the device's setup password.
@@ -87,6 +88,7 @@ BlockGrid shows the current block height, the price and its 24-hour change, and 
 3. Open **Tools → Board → Boards Manager…** (or the board icon in the left sidebar).
 4. Search for **esp32** and install **esp32 by Espressif Systems**, version **3.3.12**. Not "Arduino ESP32 Boards", which is a different package. It's a large download.
 5. Choose **Tools → Board → esp32 → ESP32 Dev Module**, or the entry for your board.
+   Then **Tools → Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**, which gives the sketch room to grow. Updating a BlockGrid that was set up with the default scheme? Do that first upload after the change over USB, since an update over Wi-Fi can't change the scheme; your settings and Wi-Fi are kept.
 6. Plug the ESP32 in by USB and select its port under **Tools → Port**. No new port? The board's USB chip needs a driver. Most use a CP210x or CH340 chip (the name is printed next to the USB socket), and the driver is a free download from the chip maker.
 
 ### 2. Install the libraries
@@ -105,7 +107,7 @@ Everything else (Wi-Fi, the web server, HTTPS, OTA) comes with the ESP32 board p
 ### 3. Open the sketch and upload it
 
 1. Download this repository (**Code → Download ZIP**) and unzip it.
-2. Open `firmware/BlockGrid/BlockGrid.ino`. Leave `build_opt.h` next to it: it sets the panel's colour depth, and the sketch won't compile without it.
+2. Open `firmware/BlockGrid/BlockGrid.ino`. Leave `build_opt.h` and `seasonal_particles.h` next to it: the first sets the panel's colour depth, the second draws the falling particles, and the sketch won't compile without them.
 3. **Restart the Arduino IDE once.** This rebuilds the panel library with that colour depth. Skip it and mixed colours come out wrong: orange turns pink.
 4. Check two settings near the top of the sketch:
    - **`PANEL_VERSION`:** check the label on the back of the panel. Ends in `-24S-A2.1` or `-24S-V2.1`? Use `1`. Ends in `-24S-A1`? Use `2` (the default).
@@ -131,7 +133,7 @@ Each BlockGrid has its own setup password, which also protects over-the-air upda
 | Bottom | Dimmer (at the lowest level: display off) | Next currency |
 | Both, for 3 s | | Restart |
 
-**The web control page** does everything the buttons do, and also lets you choose the price effect, data sources, update interval, your node's address and the Wi-Fi network. It has no password, so anyone on your Wi-Fi can use it.
+**The web control page** does everything the buttons do, and also lets you choose the price effect, falling particles, data sources, update interval, your node's address and the Wi-Fi network. It has no password, so anyone on your Wi-Fi can use it.
 
 **Using your own node:** under **Data sources → Block height**, choose **My node** and enter the mempool app's address, as you'd type it into a browser (for example `https://192.168.1.50:50194`). BlockGrid asks your node first and falls back to the public servers if it doesn't answer. Self-signed certificates work fine.
 
@@ -143,7 +145,7 @@ Each BlockGrid has its own setup password, which also protects over-the-air upda
 
 | Path | Contents |
 |---|---|
-| `firmware/BlockGrid/` | The Arduino sketch and `build_opt.h` |
+| `firmware/BlockGrid/` | The Arduino sketch, `seasonal_particles.h` and `build_opt.h` |
 | `docs/index.html` | The simulator (also the live demo, via GitHub Pages) |
 | `docs/images/` | The GIFs and pictures on this page |
 | `hardware/` | Parts list, wiring, button board layout and assembly |
