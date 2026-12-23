@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// BlockGrid v1.2
+// BlockGrid v1.2.2
 //
 // A desk-size Bitcoin dashboard for an ESP32 driving a Waveshare
 // RGB-Matrix-P2.5-96x48-F (96x48 HUB75) LED panel: the current block height,
@@ -18,12 +18,13 @@
 // MIT License, (c) 2026 n0cturnality. See LICENSE.
 // ---------------------------------------------------------------------------
 
-#define BLOCKGRID_VERSION "1.2"
+#define BLOCKGRID_VERSION "1.2.2"
 
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include "seasonal_particles.h"   // falling petals, fireflies, leaves and snow behind the data
 #include <time.h>                 // the season comes from the date (NTP, see startClock())
 #include <WiFi.h>
+#include <esp_wifi.h>   // wifiBeginNoPmf(): Wi-Fi without management-frame protection
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
@@ -1011,6 +1012,32 @@ void drawTitleBeveled() {
 
 // ---------- Globals ----------
 Preferences preferences;
+
+// ---------- Wi-Fi management-frame protection (PMF, 802.11w) ----------
+// 0 = off (default): on a UniFi network an ESP32 with PMF on lost all traffic
+//     for 1-3 minutes about every 30 minutes while still "connected" (the
+//     access point's periodic group-key change; "wifi:Invalid MMIE" in the log).
+// 1 = on (the ESP32's own default). Needed only for a network that requires
+//     PMF (WPA3-only).
+#define WIFI_PMF 0
+
+// Every join of the saved network goes through here: set up as WiFi.begin()
+// does, apply the PMF setting, then connect. The core switches PMF on inside
+// WiFi.begin(), so it's changed after that and before connecting.
+// WiFi.reconnect() and the radio's own reconnects reuse the setting.
+void wifiBeginNoPmf(const char *ssid, const char *pass) {
+    WiFi.begin(ssid, pass, 0, nullptr, false);       // set up, don't connect yet
+#if !WIFI_PMF
+    wifi_config_t c;
+    if (esp_wifi_get_config(WIFI_IF_STA, &c) == ESP_OK) {
+        c.sta.pmf_cfg.capable = false;                // no management-frame protection
+        c.sta.pmf_cfg.required = false;
+        esp_wifi_set_config(WIFI_IF_STA, &c);
+    }
+#endif
+    esp_wifi_connect();
+}
+
 WebServer server(80);   // served from loop() via server.handleClient() — see serveWeb()
 DNSServer dnsServer;    // setup mode only: answers every name with BlockGrid's own address
 
@@ -2237,7 +2264,7 @@ void processWifiJoin() {
     wifiFailSsid[0] = '\0';
     WiFi.disconnect();
     delay(100);
-    WiFi.begin(joinSsid.c_str(), joinPassword.c_str());
+    wifiBeginNoPmf(joinSsid.c_str(), joinPassword.c_str());
     WiFi.setSleep(false);
     unsigned long start = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) delay(50);
@@ -2257,7 +2284,7 @@ void processWifiJoin() {
     webPendingJoinMs.store(0);
     WiFi.disconnect();
     delay(100);
-    WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
+    wifiBeginNoPmf(savedSsid.c_str(), savedPassword.c_str());
     WiFi.setSleep(false);
     // loop()'s reconnect handling takes it from here.
     unsigned long now = millis();
@@ -2571,7 +2598,7 @@ void retrySavedNetworkFromSetup() {
     if (!apTryingSaved) {
         if (scanRunning || now - apLastSavedTryMs < AP_RETRY_SAVED_MS) return;
         Serial.printf("Setup mode: trying the saved network \"%s\" again...\n", savedSsid.c_str());
-        WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
+        wifiBeginNoPmf(savedSsid.c_str(), savedPassword.c_str());
         apTryingSaved = true;
         apSavedTryStartMs = now;
         return;
@@ -3057,7 +3084,7 @@ void setup() {
             drawSplashFrame();
         }
         WiFi.setHostname(getDeviceHostname().c_str());   // how this device appears in your router's list (must be set before begin())
-        WiFi.begin(ssid.c_str(), password.c_str());
+        wifiBeginNoPmf(ssid.c_str(), password.c_str());
         // No Wi-Fi power saving: with it on, the radio naps between beacons,
         // which slows the control page's replies and makes blockgrid-xxxx.local
         // lookups fail now and then. The extra power is tiny next to the LEDs.
@@ -3166,10 +3193,12 @@ uint8_t coingeckoRefusals = 0;               // refusals in a row (reset by a su
 // code -1 covers "couldn't connect" and "the secure handshake ran out of
 // time" (setHandshakeTimeout()), which it otherwise prints as the
 // unhelpful "ERROR - Generic error".
+bool fetchMemoryFailed = false;   // a TLS failure this check was for lack of memory, not the network
 void tlsReason(WiFiClientSecure &client, char *buf, size_t n) {
     buf[0] = 0;
     if (client.lastError(buf, n) == -1)
         snprintf(buf, n, "no connection, or the secure handshake timed out");
+    if (strstr(buf, "emory")) fetchMemoryFailed = true;
 }
 
 // Prints why an HTTPS request failed: the TLS library's reason for
@@ -4067,6 +4096,18 @@ void stopSplashRenderer() {
 // allowUi = false during the boot splash: the retry wait then just sleeps
 // instead of polling the buttons and web page, which can draw on the panel
 // while the splash timer is drawing it.
+// When nothing gets through while Wi-Fi says connected:
+// restart the radio, and reboot if that doesn't bring traffic back.
+#define REJOIN_GAP_MS          (5UL * 60UL * 1000UL)    // radio restarts at most this often
+#define STALL_AGAIN_MS        (15UL * 60UL * 1000UL)    // stalled again this soon after one: reboot
+#define REJOIN_CONNECT_MS     (20UL * 1000UL)           // not connected this long after one: reboot
+#define STALL_REBOOT_UPTIME_MS (30UL * 60UL * 1000UL)   // no stall reboot sooner than this after a start
+uint8_t deadChecks = 0;            // checks in a row on which every server failed
+unsigned long lastRejoinMs = 0;    // when the radio was last restarted for a stall
+unsigned long rejoinStartMs = 0;   // non-zero while waiting to reconnect after one
+bool rejoinWanted = false;
+bool stallRebootWanted = false;
+
 PriceSnapshot fetchAndCacheBitcoinData(bool allowUi) {
     float price = 0.0f, priceJPY = 0.0f, priceEUR = 0.0f;
     float usdChange = NAN, jpyChange = NAN, eurChange = NAN;
@@ -4074,6 +4115,7 @@ PriceSnapshot fetchAndCacheBitcoinData(bool allowUi) {
     // interval, the block height every minute (see BLOCK_CHECK_MS).
     bool wantPrice = priceCheckDue(), wantBlock = blockCheckDue();
     bool priceOk = false;
+    fetchMemoryFailed = false;
     uint32_t blockHeight = 0;
     // How long each took: a failure that took the full timeout (a server not
     // answering at all) isn't repeated straight away — repeating it would
@@ -4145,6 +4187,22 @@ PriceSnapshot fetchAndCacheBitcoinData(bool allowUi) {
         shownBlockFrom  = lastBlockFrom;
     } else if (wantBlock && haveBlockData) {
         Serial.printf("Block height fetch failed — keeping cached height from %lus ago\n", (millis() - lastGoodBlockMs) / 1000UL);
+    }
+
+    // Nothing got through although Wi-Fi says connected: every server failed
+    // on two checks in a row, not for lack of memory. loop() then rejoins
+    // (see REJOIN_GAP_MS).
+    if (wantPrice || wantBlock) {
+        const bool allFailed = !(wantPrice && priceOk) && !(wantBlock && blockHeight > 0);
+        if (allFailed && !fetchMemoryFailed && WiFi.status() == WL_CONNECTED) deadChecks++;
+        else deadChecks = 0;
+        if (deadChecks >= 2) {
+            if (lastRejoinMs != 0 && millis() - lastRejoinMs < STALL_AGAIN_MS) {
+                if (millis() >= STALL_REBOOT_UPTIME_MS) stallRebootWanted = true;   // the radio restart didn't hold
+            } else if (lastRejoinMs == 0 || millis() - lastRejoinMs >= REJOIN_GAP_MS) {
+                rejoinWanted = true;
+            }
+        }
     }
 
     return currentSnapshot();
@@ -4387,6 +4445,33 @@ void loop() {
     // Wi-Fi lost: noticed within a few seconds (not only when a check is
     // due), then retried without blocking — the buttons and display keep
     // working meanwhile. See WIFI_RETRY_FIRST_MS.
+    // Connected but nothing getting through (see fetchAndCacheBitcoinData()):
+    // switch the radio fully off and on, join afresh, and wait in the
+    // reconnect below (which reboots if it isn't back within
+    // REJOIN_CONNECT_MS). Stalled again soon after: reboot.
+    if (currentState == DeviceState::RUNNING && stallRebootWanted) {
+        rebootNow("No traffic again soon after restarting the radio");
+    }
+    if (currentState == DeviceState::RUNNING && rejoinWanted) {
+        rejoinWanted = false;
+        deadChecks = 0;
+        lastRejoinMs = now;
+        rejoinStartMs = now;
+        Serial.println("No traffic despite Wi-Fi \"connected\" — restarting the radio");
+        WiFi.disconnect();
+        WiFi.mode(WIFI_OFF);
+        delay(300);
+        WiFi.mode(WIFI_STA);
+        WiFi.setHostname(getDeviceHostname().c_str());
+        wifiBeginNoPmf(savedSsid.c_str(), savedPassword.c_str());
+        WiFi.setSleep(false);
+        wifiLostSinceMs = now ? now : 1;
+        reconnectStartMs = now;
+        reconnectDelayMs = WIFI_RETRY_FIRST_MS;
+        lastOfflineRedrawMs = now;
+        currentState = DeviceState::RECONNECTING;
+        return;
+    }
     if (currentState == DeviceState::RUNNING) {
         if (WiFi.status() == WL_CONNECTED) wifiLostSinceMs = 0;
         else if (wifiLostSinceMs == 0) wifiLostSinceMs = now ? now : 1;
@@ -4402,11 +4487,14 @@ void loop() {
     if (currentState == DeviceState::RECONNECTING) {
         if (WiFi.status() == WL_CONNECTED) {
             Serial.printf("Reconnected after %lus.\n", (now - wifiLostSinceMs) / 1000UL);
+            rejoinStartMs = 0;
             currentState = DeviceState::RUNNING;
             wifiLostSinceMs = 0;
             setupOTA();  // re-arm OTA in case the IP/mDNS state went stale
             startClock();
             lastPriceCheckMs = lastBlockCheckMs = 0;   // fresh data straight away
+        } else if (rejoinStartMs != 0 && now - rejoinStartMs >= REJOIN_CONNECT_MS) {
+            rebootNow("Wi-Fi didn't come back after restarting the radio");
         } else if (now - wifiLostSinceMs >= WIFI_FALLBACK_SETUP_MS) {
             Serial.printf("No WiFi for %lus — switching to Wi-Fi setup mode\n", (now - wifiLostSinceMs) / 1000UL);
             saveBrightnessNow();
@@ -4417,7 +4505,7 @@ void loop() {
                 // A fresh attempt rather than waiting on a stuck one.
                 Serial.printf("Still no WiFi (%lus) — trying again\n", (now - wifiLostSinceMs) / 1000UL);
                 WiFi.disconnect();
-                WiFi.begin(savedSsid.c_str(), savedPassword.c_str());
+                wifiBeginNoPmf(savedSsid.c_str(), savedPassword.c_str());
                 WiFi.setSleep(false);
                 reconnectStartMs = now;
                 reconnectDelayMs = reconnectDelayMs * 2 > WIFI_RETRY_MAX_MS ? WIFI_RETRY_MAX_MS : reconnectDelayMs * 2;

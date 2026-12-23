@@ -1,8 +1,8 @@
 // seasonal_particles.h: falling seasonal particles for BlockGrid.
 //
-// Spring: cherry petals tumbling on a gusting wind, with the odd whole blossom.
-// Summer: fireflies, and a firework for a new block.
-// Autumn: Japanese maple and ginkgo leaves swinging and turning as they fall.
+// Spring: cherry petals tumbling on a gusting wind, some pale pink to white.
+// Summer: fireflies at three distances, and a golden willow firework for a new block.
+// Autumn: maple and ginkgo leaves swinging and turning as they fall.
 // Winter: snow in three depths pushed by the wind, with the odd sparkling crystal.
 //
 // A port of the simulator's particle code (its "falling" module), which was
@@ -40,7 +40,7 @@ struct P {
   float x, y, vx, vy;
   float a, b, c, d, e, f;
   float born, life;
-  uint8_t r, g, b2, r2, g2, bb2;      // colour, and a second colour (fireworks)
+  uint8_t r, g, b2;                   // colour
   uint8_t kind, depth;
 };
 inline P parts[MAXF];
@@ -84,21 +84,36 @@ template <class D, int R> inline void sprite(D *d, const char *const (&rows)[R],
   }
 }
 
+// A colour with room for fractions, and a mix of two (k = 0 is a, 1 is b).
+struct F3 { float r, g, b; };
+inline F3 mix(F3 a, F3 b, float k) { return { a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k }; }
+
 inline P *add() { return n < MAXF ? &parts[n++] : nullptr; }
 
-// ───────── spring: cherry blossom on the wind ─────────
-// depth 1 = near; a = drift, b = rot, c = spin, d = phase; kind 1 = a whole blossom.
+// ───────── spring: cherry petals on the wind ─────────
+// depth 1 = near; a = drift, b = rot, c = spin, d = phase; kind 1 = a lighter
+// accent petal (about one in six), e = how white it is (0 pale pink, 1 white).
 const C3 PINK[4] = { { 255, 70, 150 }, { 255, 95, 170 }, { 245, 45, 130 }, { 255, 125, 185 } };   // saturated, so they stay pink when dimmed
 const char *const PETAL0[2] = { "o#", "#+" };   // flat
 const char *const PETAL1[2] = { "#o", "+#" };   // flat, the other way
 const char *const PETAL2[2] = { "#", "o" };     // tilted
 const char *const PETAL3[1] = { "o#" };         // edge-on
-const char *const BLOSSOM[3] = { ".#.", "#o#", ".#." };
+constexpr F3 PALE = { 255, 170, 205 }, WHITE = { 255, 245, 248 };
+constexpr float PALE_SHARE = .16f;
 
+// Rows in three colours: '#' petal, 'o' lit edge, '+' shaded side.
+template <class D, int R> inline void petal(D *d, const char *const (&rows)[R], float x, float y, F3 c, F3 lit, F3 shade, bool flip) {
+  const int w = strlen(rows[0]);
+  for (int r = 0; r < R; r++) for (int q = 0; q < w; q++) {
+    const char ch = rows[r][flip ? w - 1 - q : q];
+    const F3 &k = ch == '#' ? c : ch == 'o' ? lit : shade;
+    px(d, x + q - (w >> 1), y + r - (R >> 1), k.r, k.g, k.b, 1);
+  }
+}
 inline void springSpawn(P &p, bool anyY) {
   p.depth = rnd01() > .55f; p.x = rnd(-10, W + 2); p.y = anyY ? rnd(-4, H) : rnd(-6, -2);
   p.vy = p.depth ? rnd(7, 11) : rnd(4, 6.5f); p.a = rnd(4, 8); p.b = rnd(0, 6.3f); p.c = rnd(2.5f, 5) * (rnd01() < .5f ? -1 : 1);
-  setC(p, pickOf(PINK)); p.kind = p.depth && rnd01() < .12f; p.d = rnd(0, 6.3f);
+  setC(p, pickOf(PINK)); p.kind = rnd01() < PALE_SHARE; p.e = rnd01(); p.d = rnd(0, 6.3f);
 }
 inline bool springStep(P &p, float dt, float t) {
   const float w = gust(t) * (p.depth ? 14 : 8);
@@ -106,58 +121,64 @@ inline bool springStep(P &p, float dt, float t) {
   return !(p.y > H + 4 || p.x > W + 8 || p.x < -14);
 }
 template <class D> inline void springDraw(D *d, P &p) {
-  const C3 c = { p.r, p.g, p.b2 };
+  F3 c = { (float)p.r, (float)p.g, (float)p.b2 }, lit, shade;
+  if (p.kind) {
+    c = mix(PALE, WHITE, p.e); lit = WHITE;
+    shade = mix(PALE, WHITE, p.e * .5f); shade = { shade.r * .7f, shade.g * .7f, shade.b * .7f };
+  } else {
+    lit = { fminf(255, c.r + 60), fminf(255, c.g + 60), fminf(255, c.b + 60) };
+    shade = { c.r * .55f, c.g * .55f, c.b * .55f };
+  }
   if (!p.depth) { px(d, p.x, p.y, c.r, c.g, c.b, .7f); return; }
-  if (p.kind) { sprite(d, BLOSSOM, p.x, p.y, C3{ 255, 120, 185 }, 1, false); px(d, p.x, p.y, 255, 225, 90, 1); return; }
   const float ph = fmodf(fmodf(p.b, 6.283f) + 6.283f, 6.283f);
   const int frame = (int)floorf(ph / 6.283f * 4) % 4;
   const bool flip = p.c < 0;
-  if (frame == 0) sprite(d, PETAL0, p.x, p.y, c, 1, flip);
-  else if (frame == 1) sprite(d, PETAL1, p.x, p.y, c, 1, flip);
-  else if (frame == 2) sprite(d, PETAL2, p.x, p.y, c, 1, flip);
-  else sprite(d, PETAL3, p.x, p.y, c, 1, flip);
+  if (frame == 0) petal(d, PETAL0, p.x, p.y, c, lit, shade, flip);
+  else if (frame == 1) petal(d, PETAL1, p.x, p.y, c, lit, shade, flip);
+  else if (frame == 2) petal(d, PETAL2, p.x, p.y, c, lit, shade, flip);
+  else petal(d, PETAL3, p.x, p.y, c, lit, shade, flip);
 }
 
-// ───────── summer: fireflies, fireworks ─────────
-// kind 0 firefly: d = phase. kind 2 rocket: a = burst
-// height, b = wait before launch, colours r/g/b2 and r2/g2/bb2. kind 3 spark:
-// a, b = last position, d = twinkle phase, colour r/g/b2.
-const C3 FIREWORK_C[6] = { { 255, 200, 60 }, { 255, 80, 60 }, { 120, 255, 120 }, { 120, 180, 255 }, { 255, 120, 200 }, { 255, 255, 220 } };
+// ───────── summer: fireflies at three distances, golden willow fireworks ─────────
+// kind 0 firefly: depth 0 far, 1 middle, 2 near; a = seconds between flashes,
+// d = phase. kind 2 rocket: a = burst height, b = wait before launch. kind 3
+// spark of the willow.
+const C3 FIREFLY_C[4] = { { 190, 255, 120 }, { 215, 255, 95 }, { 255, 235, 85 }, { 255, 195, 65 } };   // green-yellow to amber
+constexpr F3 EMBER = { 255, 130, 30 };           // what a flash cools to as it fades
 inline float bright() { return 1 / strength; }   // fireworks at full brightness, whatever the strength
 
 inline void rocket(float t, float delay) {
   P *p = add(); if (!p) return;
-  p->kind = 2; p->x = rnd(14, W - 14); p->y = H + 1; p->vy = -rnd(40, 48); p->a = rnd(10, 24); p->b = delay; p->born = t;
-  setC(*p, pickOf(FIREWORK_C)); const C3 c2 = pickOf(FIREWORK_C); p->r2 = c2.r; p->g2 = c2.g; p->bb2 = c2.b;
+  p->kind = 2; p->x = rnd(18, W - 18); p->y = H + 1; p->vy = -rnd(40, 48); p->a = rnd(12, 22); p->b = delay; p->born = t;
 }
-inline void explode(const P &f, float t) {
-  const int cnt = 28 + (int)floorf(rnd01() * 8); const float sp = rnd(19, 25);
+inline void ring(float x, float y, float t, int cnt, float v0, float life) {
+  const float off = rnd(0, 6.3f);
   for (int i = 0; i < cnt; i++) {
     P *p = add(); if (!p) return;
-    const float a = i / (float)cnt * 6.283f + rnd(-.1f, .1f), v = sp * rnd(.8f, 1.05f);
-    p->kind = 3; p->x = p->a = f.x; p->y = p->b = f.y; p->vx = cosf(a) * v; p->vy = sinf(a) * v; p->born = t; p->life = rnd(1.7f, 2.4f);
-    if (i % 3 == 0) { p->r = f.r2; p->g = f.g2; p->b2 = f.bb2; } else { p->r = f.r; p->g = f.g; p->b2 = f.b2; }
-    p->d = rnd(0, 6.3f);
+    const float a = off + i / (float)cnt * 6.283f + rnd(-.06f, .06f), v = v0 * rnd(.88f, 1.05f);
+    p->kind = 3; p->x = x; p->y = y; p->vx = cosf(a) * v; p->vy = sinf(a) * v; p->born = t; p->life = life * rnd(.85f, 1.15f);
   }
 }
 inline void summerSpawn(P &p, float t) {
-  p.kind = 0; p.x = rnd(-4, W + 4); p.y = rnd(4, H); p.vx = rnd(-1, 1); p.vy = rnd(-2, 2); p.d = rnd(0, 6.3f); p.born = t;
-  p.r = 190; p.g = 255; p.b2 = 120;
+  const float dd = rnd01(); p.kind = 0; p.depth = dd < .45f ? 0 : dd < .8f ? 1 : 2;
+  p.x = rnd(-4, W + 4); p.y = rnd(4, H); p.vx = rnd(-1, 1); p.vy = rnd(-2, 2);
+  p.d = rnd(0, 6.3f); p.a = rnd(2.6f, 4.6f); setC(p, pickOf(FIREFLY_C)); p.born = t;
 }
 inline bool summerStep(P &p, float dt, float t) {
   if (p.kind == 2) {
     if (p.b > 0) { p.b -= dt; return true; }
     p.y += p.vy * dt; p.vy += 14 * dt;                   // slowing as it climbs
-    if (p.y <= p.a || p.vy >= -6) { explode(p, t); return false; }
+    if (p.y <= p.a || p.vy >= -6) { const float x = p.x, y = p.y; ring(x, y, t, 16, 25, 3.1f); ring(x, y, t, 9, 13, 2.8f); return false; }
     return true;
   }
   if (p.kind == 3) {
-    p.a = p.x; p.b = p.y;
-    const float drag = powf(.3f, dt);
-    p.vx *= drag; p.vy = p.vy * drag + 14 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    const float drag = powf(.22f, dt);
+    p.vx *= drag; p.vy = p.vy * drag + 17 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
     return t - p.born < p.life;
   }
-  p.y += p.vy * dt; p.x += (p.vx + sinf(t * 1.3f + p.d) * 4) * dt;
+  static const float PACE[3] = { .5f, .9f, 1.5f };       // the near ones move faster
+  const float k = PACE[p.depth];
+  p.y += p.vy * k * dt; p.x += (p.vx + sinf(t * 1.3f + p.d) * 4) * k * dt;
   return !(p.y > H + 6 || p.y < -4 || p.x < -10 || p.x > W + 10 || t - p.born > 9);
 }
 template <class D> inline void summerDraw(D *d, P &p, float t) {
@@ -165,23 +186,33 @@ template <class D> inline void summerDraw(D *d, P &p, float t) {
     if (p.b > 0) return;
     px(d, p.x, p.y + 2, 255, 140, 60, .25f * bright()); px(d, p.x, p.y + 1, 255, 170, 80, .5f * bright()); px(d, p.x, p.y, 255, 230, 170, bright()); return;
   }
-  if (p.kind == 3) {                                     // bright at first, fading, twinkling near the end
-    const float age = (t - p.born) / p.life, fade = (1 - age) * (age > .6f ? .6f + .4f * sinf(t * 25 + p.d) : 1);
-    const bool hot = age < .12f;                         // white-hot for the first instant
-    const float a = fmaxf(0, fade) * bright();
-    if (age < .5f) px(d, p.a, p.b, p.r, p.g, p.b2, a * .35f);   // a short trail while it's flying out
-    px(d, p.x, p.y, hot ? 255 : p.r, hot ? 255 : p.g, hot ? 240 : p.b2, a); return;
+  if (p.kind == 3) {                                     // gold, with a long tail that hangs and droops
+    const float age = (t - p.born) / p.life;
+    if (age >= 1) return;
+    if (age < .06f) { px(d, p.x, p.y, 255, 255, 240, bright()); return; }   // white-hot for the first instant
+    const float a = (1 - age * age) * bright();
+    for (int k = 5; k >= 1; k--) px(d, p.x - p.vx * .06f * k, p.y - p.vy * .06f * k, 255, 150, 40, a * .6f * (1 - k / 6.f));
+    px(d, p.x, p.y, 255, 185, 70, a); return;
   }
-  const float pl = fmaxf(0, sinf(t * 2.5f + p.d * 5));   // a firefly, pulsing
-  px(d, p.x + 1, p.y, p.r, p.g, p.b2, pl * .3f); px(d, p.x - 1, p.y, p.r, p.g, p.b2, pl * .3f); px(d, p.x, p.y, p.r, p.g, p.b2, pl);
+  // A firefly: on in a blink, a slow fade, then dark until its next flash.
+  static const float FADE[3] = { 1.8f, 2.1f, 2.4f };
+  const float u = fmodf(t + p.d * 3, p.a), a = u < .15f ? u / .15f : fmaxf(0, 1 - (u - .15f) / FADE[p.depth]);
+  if (a <= .02f) return;
+  const F3 c = mix(EMBER, F3{ (float)p.r, (float)p.g, (float)p.b2 }, fminf(1, a * 1.4f));
+  auto dot = [&](int dx, int dy, float k) { px(d, p.x + dx, p.y + dy, c.r, c.g, c.b, a * k); };
+  if (p.depth == 0) { dot(0, 0, .6f); return; }
+  const float side = p.depth == 1 ? .21f : .45f;
+  dot(-1, 0, side); dot(1, 0, side);
+  if (p.depth == 2) { dot(0, -1, .4f); dot(0, 1, .4f); }
+  dot(0, 0, p.depth == 1 ? .85f : 1);
 }
 
-// ───────── autumn: Japanese maple (momiji) and ginkgo ─────────
+// ───────── autumn: maple and ginkgo ─────────
 // depth 0 far speck, 1 middle, 2 near. a = start x, b = swing size, c = swing
 // speed, d = swing phase, e = wind drift, f = turn angle, vx = turn speed;
 // kind 1 = ginkgo (about a third of the leaves), 0 = maple.
-const char *const MAPLE_NEAR[7]  = { "...#...", ".#.#.#.", "..###..", "##.#.##", "..###..", ".#.+.#.", "...+..." };   // seven slender lobes, like a star
-const char *const MAPLE_MID[5]   = { "..#..", "#.#.#", ".###.", "#.+.#", "..+.." };
+const char *const MAPLE_NEAR[7]  = { "...#...", "#..#..#", "##.#.##", ".#####.", "#######", "..#+#..", "...+..." };   // a solid palm with pointed lobes
+const char *const MAPLE_MID[5]   = { "..#..", "#.#.#", "#####", ".#+#.", "..+.." };
 const char *const GINKGO_NEAR[6] = { "###.###", "#######", ".#####.", "..###..", "...+...", "...+..." };   // a fan, notched at the top, on a stalk
 const char *const GINKGO_MID[4]  = { "##.##", "#####", ".###.", "..+.." };
 const C3 MAPLE_C[6]  = { { 215, 25, 30 }, { 235, 50, 25 }, { 190, 15, 40 }, { 245, 70, 20 }, { 165, 20, 45 }, { 225, 35, 30 } };
@@ -268,8 +299,8 @@ template <class D> inline void winterDraw(D *d, P &p, float t) {
 }
 
 // ───────── per season ─────────
-const float RATE[4]  = { 8, 5.4f, 2.4f, 16 };    // new particles per second
-const int   START[4] = { 16, 30, 6, 34 };        // on screen straight after a season change
+const float RATE[4]  = { 8, 4.5f, 2.4f, 16 };    // new particles per second
+const int   START[4] = { 16, 25, 6, 34 };        // on screen straight after a season change
 const int   FLURRY[4] = { 20, 0, 7, 24 };        // with a new block (summer: a firework instead)
 
 inline void spawn(bool anyY, float t) {

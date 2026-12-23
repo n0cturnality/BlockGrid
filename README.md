@@ -36,7 +36,7 @@ BlockGrid shows the current block height, the price and its 24-hour change, and 
 - **Price:** in USD, EUR or JPY, with the 24-hour change and sats per $1, €1 or ¥100. Yen is shown in 万 (units of 10,000), the way large amounts are written in Japan.
 - **Price effect:** roll, flash, sweep or none.
 - **Two looks:** the Bitcoin logo, or ビットコイン in Japanese katakana.
-- **Falling particles** (off until turned on): cherry petals tumbling on the wind in spring; fireflies and a firework for each new block in summer; Japanese maple and ginkgo leaves swinging as they fall in autumn; snow in three depths, with sparkling crystals, in winter. Drawn behind the figures at about 30 frames per second. The season follows the date (set over NTP, northern hemisphere), or can be fixed.
+- **Falling particles** (off until turned on): cherry petals tumbling on the wind in spring, some pale pink to white; fireflies near and far in summer, and a golden willow firework for each new block; maple and ginkgo leaves swinging as they fall in autumn; snow in three depths, with sparkling crystals, in winter. Drawn behind the figures at about 30 frames per second. The season follows the date (set over NTP, northern hemisphere), or can be fixed.
 - **Brightness:** 21 steps from 1 to 255, plus display off.
 - **Flicker-free output:** double-buffered DMA drive of the HUB75 panel, at 6-bit colour per channel.
 
@@ -49,7 +49,7 @@ BlockGrid shows the current block height, the price and its 24-hour change, and 
 - **Captive-portal Wi-Fi setup:** BlockGrid starts its own password-protected access point. Joining it from a phone opens the setup page automatically, with a scan of nearby networks and their signal strength; hidden networks can be entered by name.
 - **Web control page:** served at `http://blockgrid-xxxx.local` (mDNS) or the device's IP address. It covers brightness, display on/off, look, currency, price effect, falling particles, data sources, polling interval, Wi-Fi and device status, and refreshes every 5 seconds from a JSON status endpoint, so changes made with the buttons show up on it.
 - **Persistent settings:** stored in the ESP32's NVS flash, so they survive restarts and firmware updates.
-- **Wi-Fi recovery:** reconnects with a back-off of 15 seconds rising to 60. After 3 minutes offline it falls back to the setup access point, retries the saved network every 2 minutes, and rejoins it automatically when it's back.
+- **Wi-Fi recovery:** reconnects with a back-off of 15 seconds rising to 60. After 3 minutes offline it falls back to the setup access point, retries the saved network every 2 minutes, and rejoins it automatically when it's back. If Wi-Fi shows as connected but every server fails on two checks in a row, it switches the radio off and on and joins again. If that hasn't reconnected within 20 seconds, or traffic stops again within 15 minutes, it reboots.
 - **OTA updates:** firmware can be uploaded over Wi-Fi from the Arduino IDE (ArduinoOTA), protected by the device's setup password.
 
 ## What you need
@@ -112,6 +112,8 @@ Everything else (Wi-Fi, the web server, HTTPS, OTA) comes with the ESP32 board p
 4. Check two settings near the top of the sketch:
    - **`PANEL_VERSION`:** check the label on the back of the panel. Ends in `-24S-A2.1` or `-24S-V2.1`? Use `1`. Ends in `-24S-A1`? Use `2` (the default).
    - **`HAS_BUTTONS`:** `1` for the enclosure with buttons, `0` for the one without. The web page can do everything the buttons do.
+
+   Further down (search for `WIFI_PMF`), leave **`WIFI_PMF`** at `0` unless your router only allows WPA3. It switches off Wi-Fi management-frame protection (PMF, 802.11w): with it on, an ESP32 on some networks (UniFi in particular) loses all traffic for a minute or more about every half hour while still showing as connected. A WPA3-only network requires PMF, so there set it to `1`. WPA2 and mixed WPA2/WPA3 networks work with `0`.
 5. Click **Upload**.
 
 ### 4. Connect it to your Wi-Fi

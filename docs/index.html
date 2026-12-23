@@ -1472,9 +1472,9 @@ function drawChangeIndicator(priceX, y) {
 //  sketch's seasonal_particles.h is a line-for-line port of this.
 //  Drawn right after the screen is cleared, so the data drawn afterwards
 //  covers them: they fall behind the figures.
-//  Spring: cherry petals and the odd blossom on a gusting wind. Summer:
-//  fireflies, and a firework for a new block. Autumn: Japanese maple and
-//  ginkgo leaves. Winter: snow in three depths, with the odd sparkling crystal.
+//  Spring: cherry petals on a gusting wind, some pale pink to white. Summer:
+//  fireflies at three distances, and a golden willow firework for a new
+//  block. Autumn: maple and ginkgo leaves. Winter: snow in three depths, with the odd sparkling crystal.
 //  Pixels overwrite what's under them, as on the panel (it can't be read back).
 // ─────────────────────────────────────────────
 const falling = (() => {
@@ -1528,94 +1528,111 @@ function System(def) {
 // A slow, gusting wind shared by everything in a season: -1..1.
 const gust = t => Math.sin(t * .23) * .6 + Math.sin(t * .61 + 1.7) * .3 + Math.sin(t * 1.37 + .4) * .1;
 
-// Spring: cherry blossom on the wind. Petals tumble through a full turn
-// (flat, tilted, edge-on), ride the gusts, and keep their pink far away.
+// Spring: cherry petals on the wind. They tumble through a full turn (flat,
+// tilted, edge-on), ride the gusts, and keep their pink far away. About one
+// in six is a lighter accent, pale all over, from light pink to white.
 {
   const PINK = [[255,70,150],[255,95,170],[245,45,130],[255,125,185]];   // saturated sakura pinks, so they stay pink when dimmed
   const PETAL = [['o#','#+'], ['#o','+#'], ['#','o'], ['o#']];   // flat ×2, tilted, edge-on
-  const BLOSSOM = ['.#.', '#o#', '.#.'];
+  const PALE = [255, 170, 205], WHITE = [255, 245, 248], PALE_SHARE = .16;
+  const mix = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+  function petal(px, rows, x, y, cs, flip) {                    // cs: petal, lit edge, shaded side
+    const w = rows[0].length, R = rows.length;
+    for (let r = 0; r < R; r++) for (let q = 0; q < w; q++) {
+      const ch = rows[r][flip ? w - 1 - q : q], c = cs[ch === '#' ? 0 : ch === 'o' ? 1 : 2];
+      px(x + q - (w >> 1), y + r - (R >> 1), c[0], c[1], c[2], 1);
+    }
+  }
   pro.spring = { rate: 8, start: 16, flurry: 20,
     spawn(f, anyY, t) { f.layer = rnd01(); f.near = f.layer > .55; f.x = rnd(-10, W + 2); f.y = anyY ? rnd(-4, H) : rnd(-6, -2);
       f.vy = f.near ? rnd(7, 11) : rnd(4, 6.5); f.drift = rnd(4, 8); f.rot = rnd(0, 6.3); f.spin = rnd(2.5, 5) * (rnd01() < .5 ? -1 : 1);
-      f.c = pickOf(PINK); f.blossom = f.near && rnd01() < .12; f.ph = rnd(0, 6.3); },
+      f.c = pickOf(PINK); f.pale = rnd01() < PALE_SHARE; f.w = rnd01(); f.ph = rnd(0, 6.3); },
     step(f, dt, t) { const w = gust(t) * (f.near ? 14 : 8);
       f.y += f.vy * dt * (1 + .25 * Math.sin(f.rot * 2)); f.x += (f.drift + w + Math.sin(t * 1.7 + f.ph) * 3) * dt; f.rot += f.spin * dt;
       return !(f.y > H + 4 || f.x > W + 8 || f.x < -14); },
     draw(f, px) {
-      if (!f.near) { px(f.x, f.y, f.c[0], f.c[1], f.c[2], .7); return; }
-      if (f.blossom) { sprite(px, BLOSSOM, f.x, f.y, [255, 120, 185], 1, false); px(f.x, f.y, 255, 225, 90, 1); return; }
+      const c = f.pale ? mix(PALE, WHITE, f.w) : f.c;
+      if (!f.near) { px(f.x, f.y, c[0], c[1], c[2], .7); return; }
+      const cs = f.pale ? [c, WHITE, mix(PALE, WHITE, f.w * .5).map(v => v * .7)] : [c, c.map(v => Math.min(255, v + 60)), c.map(v => v * .55)];
       const ph = ((f.rot % 6.283) + 6.283) % 6.283, frame = Math.floor(ph / 6.283 * 4) % 4;
-      sprite(px, PETAL[frame], f.x, f.y, f.c, 1, f.spin < 0);
+      petal(px, PETAL[frame], f.x, f.y, cs, f.spin < 0);
     } };
 }
 
-// Summer: fireflies, as in the first version: a short green-white glow with
-// a faint pixel either side, pulsing slowly while it drifts, gone after
-// about nine seconds. No falling embers. A new block sets off a firework
-// (hanabi) instead of the usual flurry.
+// Summer: a summer evening. Fireflies at three distances: far ones small dim
+// specks, near ones large and bright and moving faster. Each lights in a
+// blink, fades slowly and stays dark a while, green-yellow to amber, cooling to
+// orange as it fades. A new block sets off a golden willow firework (hanabi)
+// instead of the usual flurry: gold sparks with long tails that hang and droop.
 {
-  const FIREWORK_C = [[255, 200, 60], [255, 80, 60], [120, 255, 120], [120, 180, 255], [255, 120, 200], [255, 255, 220]];
+  const WARM = [[190,255,120],[215,255,95],[255,235,85],[255,195,65]], EMBER = [255,130,30], GOLD = [255,185,70];
+  const FADE = [1.8, 2.1, 2.4], PACE = [.5, .9, 1.5];           // by distance: far, middle, near
+  const DRAG = .22, FALL = 17;
   const BRIGHT = () => 1 / F.strength;                       // fireworks at full brightness, whatever the particle strength
-  function rocket(list, t, delay) {
-    list.push({ kind: 'rocket', x: rnd(14, W - 14), y: H + 1, vy: -rnd(40, 48), top: rnd(10, 24), wait: delay, born: t,
-                c: pickOf(FIREWORK_C), c2: pickOf(FIREWORK_C) });
-  }
-  function explode(list, f, t) {
-    const n = 28 + Math.floor(rnd01() * 8), sp = rnd(19, 25);
+  const mix = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+  function rocket(list, delay) { list.push({ kind: 'rocket', x: rnd(18, W - 18), y: H + 1, vy: -rnd(40, 48), top: rnd(12, 22), wait: delay }); }
+  function ring(list, f, t, n, v0, life) {
+    const off = rnd(0, 6.3);
     for (let i = 0; i < n && list.length < 150; i++) {
-      const a = i / n * 6.283 + rnd(-.1, .1), v = sp * rnd(.8, 1.05);
-      list.push({ kind: 'spark', x: f.x, y: f.y, px: f.x, py: f.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, born: t, life: rnd(1.7, 2.4),
-                  c: i % 3 === 0 ? f.c2 : f.c, tw: rnd(0, 6.3) });
+      const a = off + i / n * 6.283 + rnd(-.06, .06), v = v0 * rnd(.88, 1.05);
+      list.push({ kind: 'spark', x: f.x, y: f.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, born: t, life: life * rnd(.85, 1.15) });
     }
   }
-  pro.summer = { rate: 5.4, start: 30,
-    spawn(f, anyY, t) { f.kind = 'fly'; f.x = rnd(-4, W + 4); f.y = rnd(4, H); f.vx = rnd(-1, 1); f.vy = rnd(-2, 2); f.ph = rnd(0, 6.3); f.born = t; f.c = [190, 255, 120]; },
-    // A new block: one firework, sometimes a second, smaller-timed one just after.
-    burst(list, t) { rocket(list, t, 0); if (rnd01() < .5) rocket(list, t, rnd(.5, .9)); },
+  pro.summer = { rate: 4.5, start: 25,
+    spawn(f, anyY, t) { const d = rnd01(); f.kind = 'fly'; f.d = d < .45 ? 0 : d < .8 ? 1 : 2; f.x = rnd(-4, W + 4); f.y = rnd(4, H); f.vx = rnd(-1, 1); f.vy = rnd(-2, 2);
+      f.ph = rnd(0, 6.3); f.per = rnd(2.6, 4.6); f.c = pickOf(WARM); f.born = t; },
+    burst(list, t) { rocket(list, 0); if (rnd01() < .5) rocket(list, rnd(.5, .9)); },   // a new block: one firework, sometimes two
     step(f, dt, t, list) {
       if (f.kind === 'rocket') {
         if (f.wait > 0) { f.wait -= dt; return true; }
         f.y += f.vy * dt; f.vy += 14 * dt;                      // slowing as it climbs
-        if (f.y <= f.top || f.vy >= -6) { explode(list, f, t); return false; }
+        if (f.y <= f.top || f.vy >= -6) { ring(list, f, t, 16, 25, 3.1); ring(list, f, t, 9, 13, 2.8); return false; }
         return true;
       }
-      if (f.kind === 'spark') { f.px = f.x; f.py = f.y; f.vx *= Math.pow(.3, dt); f.vy = f.vy * Math.pow(.3, dt) + 14 * dt; f.x += f.vx * dt; f.y += f.vy * dt; return t - f.born < f.life; }
-      f.y += f.vy * dt; f.x += (f.vx + Math.sin(t * 1.3 + f.ph) * 4) * dt;
+      if (f.kind === 'spark') { const k = Math.pow(DRAG, dt); f.vx *= k; f.vy = f.vy * k + FALL * dt; f.x += f.vx * dt; f.y += f.vy * dt; return t - f.born < f.life; }
+      const k = PACE[f.d];
+      f.y += f.vy * k * dt; f.x += (f.vx + Math.sin(t * 1.3 + f.ph) * 4) * k * dt;
       return !(f.y > H + 6 || f.y < -4 || f.x < -10 || f.x > W + 10 || t - f.born > 9);
     },
     draw(f, px, t) {
-      if (f.kind === 'rocket') { if (f.wait > 0) return; px(f.x, f.y + 2, 255, 140, 60, .25 * BRIGHT()); px(f.x, f.y + 1, 255, 170, 80, .5 * BRIGHT()); px(f.x, f.y, 255, 230, 170, BRIGHT()); return; }
-      if (f.kind === 'spark') {                                 // bright at first, fading, twinkling near the end
-        const age = (t - f.born) / f.life, fade = (1 - age) * (age > .6 ? .6 + .4 * Math.sin(t * 25 + f.tw) : 1);
-        const hot = age < .12 ? 1 : 0;                          // white-hot for the first instant
-        const a = Math.max(0, fade) * BRIGHT();
-        if (age < .5) px(f.px, f.py, f.c[0], f.c[1], f.c[2], a * .35);   // a short trail while it's flying out
-        px(f.x, f.y, hot ? 255 : f.c[0], hot ? 255 : f.c[1], hot ? 240 : f.c[2], a); return;
+      if (f.kind === 'rocket') { if (f.wait > 0) return; const B = BRIGHT(); px(f.x, f.y + 2, 255, 140, 60, .25 * B); px(f.x, f.y + 1, 255, 170, 80, .5 * B); px(f.x, f.y, 255, 230, 170, B); return; }
+      if (f.kind === 'spark') {
+        const B = BRIGHT(), age = (t - f.born) / f.life; if (age >= 1) return;
+        if (age < .06) { px(f.x, f.y, 255, 255, 240, B); return; }   // white-hot for the first instant
+        const a = 1 - age * age;
+        for (let k = 5; k >= 1; k--) px(f.x - f.vx * .06 * k, f.y - f.vy * .06 * k, 255, 150, 40, a * .6 * (1 - k / 6) * B);
+        px(f.x, f.y, GOLD[0], GOLD[1], GOLD[2], a * B); return;
       }
-      const pl = Math.max(0, Math.sin(t * 2.5 + f.ph * 5));
-      px(f.x + 1, f.y, f.c[0], f.c[1], f.c[2], pl * .3); px(f.x - 1, f.y, f.c[0], f.c[1], f.c[2], pl * .3); px(f.x, f.y, f.c[0], f.c[1], f.c[2], pl);
+      const u = (t + f.ph * 3) % f.per, a = u < .15 ? u / .15 : Math.max(0, 1 - (u - .15) / FADE[f.d]);
+      if (a <= .02) return;
+      const c = mix(EMBER, f.c, Math.min(1, a * 1.4)), dot = (dx, dy, k) => px(f.x + dx, f.y + dy, c[0], c[1], c[2], a * k);
+      if (f.d === 0) { dot(0, 0, .6); return; }
+      const side = f.d === 1 ? .21 : .45;
+      dot(-1, 0, side); dot(1, 0, side);
+      if (f.d === 2) { dot(0, -1, .4); dot(0, 1, .4); }
+      dot(0, 0, f.d === 1 ? .85 : 1);
     } };
 }
 
 // Autumn: Japanese maple (momiji) and ginkgo. Hand-drawn pixel leaves: the
-// maple a star of seven slender pointed lobes in reds, the ginkgo a golden
+// maple a solid palm with pointed lobes in reds, the ginkgo a golden
 // notched fan on a stalk (about a third of them). Near leaves 7 px across,
 // middle ones 5, far ones a speck. Fewer of them,
 // each starting clear of the others so they rarely overlap. Each swings side
 // to side as it falls and slowly turns over, narrowing to a sliver and
 // widening again (drawn squeezed, then mirrored).
 {
-  const NEAR = ['...#...',          // Japanese maple: seven slender lobes, like a star
-                '.#.#.#.',
-                '..###..',
+  const NEAR = ['...#...',          // maple: a solid palm, three upper lobes, two side lobes
+                '#..#..#',
                 '##.#.##',
-                '..###..',
-                '.#.+.#.',
+                '.#####.',
+                '#######',
+                '..#+#..',
                 '...+...'];
   const MID  = ['..#..',
                 '#.#.#',
-                '.###.',
-                '#.+.#',
+                '#####',
+                '.#+#.',
                 '..+..'];
   const GINKGO_NEAR = ['###.###',   // ginkgo: a fan, notched at the top, on a stalk
                        '#######',
